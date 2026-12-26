@@ -237,6 +237,16 @@ async function starSearch(env, which, sinceMs, dry = false) {
       const pos = STAR_POS.some((w) => has(t, w)) || /[“"«]/.test(raw) || /#\s?\d+|\bep\.?\s?\d+/i.test(raw) ||
         new RegExp("(with|ft\\.?|feat\\.?|x)\\s+(" + nameRe + ")", "i").test(raw) || new RegExp("(" + nameRe + ")\\s*[|:–—-]", "i").test(raw);
       if (!pos) continue;
+      // звезда должна быть гостем, а не темой чужого разговора
+      const words = norm(raw).trim().split(" ");
+      const keyWords = who.keys.map((k) => norm(k).trim().split(" "));
+      let at = -1;
+      for (let i = 0; i < words.length && at < 0; i++) for (const kw of keyWords) if (kw.every((w, j) => words[i + j] === w)) { at = i; break; }
+      const guestRe = new RegExp("(with|ft\\.?|feat\\.?|featuring|x|guest|joined by)\\s+(" + nameRe + ")", "i");
+      if (!(at >= 0 && at <= 3) && !guestRe.test(raw)) continue;
+      if (new RegExp("(" + nameRe + ")('s|’s)?\\s+(wife|husband|son|daughter|ex|exes|mom|mother|dad|father|kids|baby|girlfriend|boyfriend|brother|sister|fans)\\b", "i").test(raw)) continue;
+      const letters = raw.replace(/[^A-Za-z]/g, "");
+      if (letters.length > 25 && raw.replace(/[^A-Z]/g, "").length / letters.length > 0.7) continue;   // КАПС — обычно сплетни
       found.set(id, { id, title: decode(s.title), channelId: s.channelId, channel: decode(s.channelTitle), who: who.name, published: s.publishedAt });
     }
   }
