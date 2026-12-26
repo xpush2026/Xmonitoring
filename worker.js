@@ -9,7 +9,7 @@
 //   TG_CHAT    — ваш chat_id
 //   HUB_SECRET — любая длинная случайная строка (секрет)
 //   YT_KEY     — ключ YouTube Data API (секрет) — для поиска звёзд по всему YouTube
-// Расписание (Cron Trigger): */15 * * * * — продлевает подписку на каналы и ищет звёзд на других каналах.
+// Расписание (Cron Trigger): */15 * * * * — продлевает подписку, ищет звёзд на других каналах и сверяет, не пропустил ли YouTube уведомления.
 
 const ZW_URL = "https://raw.githubusercontent.com/xpush2026/xmonitoring/main/zw.py";
 const HUB = "https://pubsubhubbub.appspot.com/subscribe";
@@ -89,17 +89,21 @@ function score(cfg, ch, title, hosts) {
 }
 
 // ведущие канала: имя, которое стоит в 40%+ последних названий
+function hostsFromTitles(cfg, titles) {
+  const out = new Set();
+  if (titles.length < 5) return out;
+  for (const n of cfg.names) {
+    const c = titles.filter((t) => n.keys.some((k) => has(t, k))).length;
+    if (c >= 0.4 * titles.length) out.add(n.name);
+  }
+  return out;
+}
+const feedEntries = (xml) => [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((m) => ({
+  id: tag(m[1], "yt:videoId"), title: tag(m[1], "title"), published: tag(m[1], "published"), author: tag(tag(m[1], "author"), "name") }));
 async function hostsOf(cfg, channelId) {
   try {
     const xml = await (await fetch("https://www.youtube.com/feeds/videos.xml?channel_id=" + channelId)).text();
-    const titles = [...xml.matchAll(/<entry>[\s\S]*?<title>([^<]*)<\/title>/g)].map((m) => norm(decode(m[1])));
-    const out = new Set();
-    if (titles.length < 5) return out;
-    for (const n of cfg.names) {
-      const c = titles.filter((t) => n.keys.some((k) => has(t, k))).length;
-      if (c >= 0.4 * titles.length) out.add(n.name);
-    }
-    return out;
+    return hostsFromTitles(cfg, feedEntries(xml).map((e) => norm(e.title)));
   } catch { return new Set(); }
 }
 
@@ -144,13 +148,19 @@ async function onNotify(env, body) {
   const cfg = await config();
   const ch = cfg.channels[channelId];
   if (!ch) return "unknown channel";
-  if (await isShort(id)) return "short";
-  const { p, why } = score(cfg, ch, title, await hostsOf(cfg, channelId));
-  if (why.includes("нарезка") || !(p >= MIN_SCORE || (ALL_TIER_A && ch.tier === "A"))) return "low " + p;
-  const mins = Math.max(0, Math.round(ageH * 60));
-  const text = `${p >= HOT_SCORE ? "🔥" : "🆕"} ${author} (канал ${ch.tier})\n${title}\n⭐ ${p}: ${why.join(", ") || "—"}\n⏱ вышло ${mins} мин назад\nhttps://www.youtube.com/watch?v=${id}`;
-  await tg(env, text);
-  return "sent";
+  const r = await judge(cfg, ch, { id, title, author, ageH }, await hostsOf(cfg, channelId), false);
+  if (r.text) await tg(env, r.text);
+  return r.result;
+}
+
+// решает, присылать ли выпуск; late — догнали сверкой (уведомление YouTube не пришло)
+async function judge(cfg, ch, v, hosts, late) {
+  if (await isShort(v.id)) return { result: "short" };
+  const { p, why } = score(cfg, ch, v.title, hosts);
+  if (why.includes("нарезка") || !(p >= MIN_SCORE || (ALL_TIER_A && ch.tier === "A"))) return { result: "low " + p };
+  const mins = Math.max(0, Math.round(v.ageH * 60));
+  const ago = mins < 90 ? mins + " мин" : (mins / 60).toFixed(1) + " ч";
+  return { result: "sent", text: `${late ? "↩️" : p >= HOT_SCORE ? "🔥" : "🆕"} ${v.author} (канал ${ch.tier})\n${v.title}\n⭐ ${p}: ${why.join(", ") || "—"}\n⏱ вышло ${ago} назад${late ? " · уведомление YouTube не пришло, нашла сверка" : ""}\nhttps://www.youtube.com/watch?v=${v.id}` };
 }
 
 async function subscribeBatch(env, force = false) {
@@ -179,6 +189,7 @@ async function subscribeBatch(env, force = false) {
   }));
   st.idx += part.length;
   await env.KV.put("sub", JSON.stringify(st));
+  if (st.idx >= ids.length && !(await env.KV.get("since"))) await env.KV.put("since", String(Date.now()));
   return { batch: part.length, accepted: ok, done: st.idx, total: ids.length };
 }
 
@@ -290,6 +301,72 @@ async function starTick(env) {
   }
 }
 
+
+// ---------- сверка: не пропустил ли YouTube уведомления ----------
+const REC_BATCH = 35;             // каналов за один запуск
+const REC_DELAY_M = 30;           // выпуск младше 30 минут не проверяем — уведомление может быть в пути
+const chiDate = (t) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(new Date(t));
+const chiHour = (t) => +new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", hour: "numeric", hourCycle: "h23" }).format(new Date(t));
+
+async function reconcile(env) {
+  const cfg = await config();
+  const ids = Object.keys(cfg.channels);
+  const since = +(await env.KV.get("since")) || 0;
+  if (!since) {
+    const st = JSON.parse((await env.KV.get("sub")) || "{}");
+    if (st.idx >= ids.length) await env.KV.put("since", String(Date.now()));
+    return { skip: "подписка ещё не завершена" };
+  }
+  const rec = JSON.parse((await env.KV.get("rec")) || '{"i":0,"last":{}}');
+  const now = Date.now(), upto = now - REC_DELAY_M * 60e3;
+  const part = [];
+  for (let k = 0; k < REC_BATCH; k++) part.push(ids[(rec.i + k) % ids.length]);
+  rec.i = (rec.i + REC_BATCH) % ids.length;
+  let checked = 0, ok = 0, late = 0, errors = 0, processed = 0;
+  const texts = [];
+  const feeds = await Promise.all(part.map(async (cid) => {
+    try { return [cid, await (await fetch("https://www.youtube.com/feeds/videos.xml?channel_id=" + cid)).text()]; } catch { return [cid, null]; }
+  }));
+  for (const [cid, xml] of feeds) {
+    if (!xml || !xml.includes("<feed")) { errors++; continue; }
+    const from = Math.max(since, (rec.last[cid] || since) - REC_DELAY_M * 60e3);
+    const entries = feedEntries(xml);
+    let hosts = null;
+    for (const e of entries) {
+      const pub = Date.parse(e.published);
+      if (!(pub > from && pub <= upto)) continue;
+      checked++;
+      if (await env.KV.get("v:" + e.id)) { ok++; continue; }
+      late++;
+      await env.KV.put("v:" + e.id, "1", { expirationTtl: 7 * 86400 });
+      if (processed >= 8) continue;                                  // лимит запросов Cloudflare
+      processed++;
+      hosts = hosts || hostsFromTitles(cfg, entries.map((x) => norm(x.title)));
+      const r = await judge(cfg, cfg.channels[cid], { ...e, ageH: (now - pub) / 3600e3 }, hosts, true);
+      if (r.text) texts.push(r.text);
+    }
+    rec.last[cid] = upto + REC_DELAY_M * 60e3;
+  }
+  if (texts.length) await tg(env, texts.join("\n\n"));
+  await env.KV.put("rec", JSON.stringify(rec));
+  // счётчик за сутки (по Чикаго)
+  const day = chiDate(now), sk = "stats:" + day;
+  const stt = JSON.parse((await env.KV.get(sk)) || '{"checked":0,"ok":0,"late":0}');
+  stt.checked += checked; stt.ok += ok; stt.late += late;
+  await env.KV.put(sk, JSON.stringify(stt), { expirationTtl: 14 * 86400 });
+  // отчёт за вчера — один раз в день, после 7 утра по Чикаго
+  if (chiHour(now) >= 7 && (await env.KV.get("rep")) !== day) {
+    const yd = chiDate(now - 86400e3);
+    const y = JSON.parse((await env.KV.get("stats:" + yd)) || "null");
+    if (y && y.checked) {
+      const pct = Math.round((100 * y.ok) / y.checked);
+      await tg(env, `📊 Сверка за ${yd}: на 200 каналах вышло ${y.checked} видео (вместе с шортами). Уведомление YouTube пришло вовремя по ${y.ok} (${pct}%), догнала сверка — ${y.late}.${y.late ? " Догнанные выпуски приходили с пометкой ↩️." : " Ничего не пропущено."}`);
+    }
+    await env.KV.put("rep", day);
+  }
+  return { batch: part.length, checked, ok, late, errors };
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -323,7 +400,8 @@ export default {
     }
     if (url.pathname === "/status") {
       const st = JSON.parse((await env.KV.get("sub")) || "{}");
-      return Response.json({ self: await env.KV.get("self"), subscribe: st, stars: JSON.parse((await env.KV.get("stars")) || "{}"), yt_key: !!env.YT_KEY });
+      return Response.json({ self: await env.KV.get("self"), subscribe: st, stars: JSON.parse((await env.KV.get("stars")) || "{}"), yt_key: !!env.YT_KEY,
+        since: +(await env.KV.get("since")) || null, today: JSON.parse((await env.KV.get("stats:" + chiDate(Date.now()))) || "null") });
     }
     return new Response("YouTube → Telegram monitor");
   },
@@ -331,7 +409,11 @@ export default {
     ctx.waitUntil((async () => {
       const r = await subscribeBatch(env);
       console.log(JSON.stringify(r));
-      if (!r.batch) console.log(JSON.stringify(await starTick(env)));   // не в том же запуске, что подписка (лимит 50 запросов)
+      if (r.batch) return;                                   // в одном запуске — что-то одно (лимит 50 запросов)
+      const s = await starTick(env);
+      console.log(JSON.stringify(s));
+      if (s.which) return;
+      console.log(JSON.stringify(await reconcile(env)));
     })());
   },
 };
