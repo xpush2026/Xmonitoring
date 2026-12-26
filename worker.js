@@ -26,7 +26,17 @@ const REST_EVERY_H = 24;          // остальные имена уровня 
 const STAR_GROUP = 12;            // имён в одном поисковом запросе
 const REST_GROUP = 15;
 const MIN_SUBS = 20000;           // каналы меньше этого — пропускаем (там много подделок и ИИ-роликов)
-const STAR_STOP = ["reacts", "reaction", "reacting", "compilation", "tribute", "fan made", "fanmade", "ai generated", "explained", "breakdown",
+// признаки настоящего интервью в названии (нужен хотя бы один)
+const STAR_POS = ["interview", "interviews", "podcast", "episode", "talks", "opens up", "reveals", "sits down", "conversation", "speaks", "admits",
+  "says", "tells", "confesses", "explains", "discusses", "joins", "details", "recalls", "responds", "addresses", "breaks silence", "on why",
+  "unfiltered", "uncut", "exclusive", "honest", "shares", "gets real", "q&a", "in conversation"];
+// каналы с такими словами в названии — не первоисточник
+const CH_STOP = ["react", "reacts", "reaction", "clips", "clip", "fan", "fans", "tribute", "music", "lyrics", "playlist", "hits", "gaming", "games",
+  "movies", "movie", "cinema", "films", "film", "drama", "trailers", "recap", "true crime", "explained", "facts", "radio", "songs", "beats", "vibes"];
+const CAT_OK = new Set(["17", "22", "23", "24", "25"]);   // спорт, люди и блоги, юмор, развлечения, новости
+const STAR_STOP = ["playlist", "songs", "hits", "mix", "remix", "album", "gameplay", "walkthrough", "ps5", "scenes",
+  "ranked", "ranking", "then and now", "life after", "true crime", "showdown", "christmas songs", "nonstop", "1 hour", "slowed", "lofi", "sleep",
+  "vs", "reacts", "reaction", "reacting", "compilation", "tribute", "fan made", "fanmade", "ai generated", "explained", "breakdown",
   "full movie", "movie recap", "audiobook", "best moments", "funniest moments", "top 10", "edit", "lyrics", "karaoke", "documentary", "biography",
   "life story", "net worth", "rise and fall", "what happened to", "livestream", "live stream", "trailer", "teaser", "highlights", "shorts"];
 
@@ -208,7 +218,14 @@ async function starSearch(env, which, sinceMs, dry = false) {
       if (!id || s.liveBroadcastContent !== "none" || cfg.channels[s.channelId]) continue;
       const t = norm(decode(s.title));
       const who = g.find((n) => n.keys.some((k) => has(t, k)));
-      if (!who || STAR_STOP.some((w) => has(t, w))) continue;
+      if (!who || STAR_STOP.some((w) => has(t, w)) || CH_STOP.some((w) => has(norm(decode(s.channelTitle)), w))) continue;
+      if (cfg.names.filter((n) => n.tier === "A" && n.keys.some((k) => has(t, k))).length >= 3) continue;   // подборки и плейлисты
+      if ((decode(s.title).match(/[^\x00-\x7F\u2018-\u201F\u2026\u2013\u2014]/g) || []).length > 3) continue;   // не по-английски
+      const raw = decode(s.title);
+      const nameRe = who.keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+      const pos = STAR_POS.some((w) => has(t, w)) || /[“"«]/.test(raw) || /#\s?\d+|\bep\.?\s?\d+/i.test(raw) ||
+        new RegExp("(with|ft\\.?|feat\\.?|x)\\s+(" + nameRe + ")", "i").test(raw) || new RegExp("(" + nameRe + ")\\s*[|:–—-]", "i").test(raw);
+      if (!pos) continue;
       found.set(id, { id, title: decode(s.title), channelId: s.channelId, channel: decode(s.channelTitle), who: who.name, published: s.publishedAt });
     }
   }
@@ -218,8 +235,9 @@ async function starSearch(env, which, sinceMs, dry = false) {
   if (!fresh.length) return { searches: groups.length, found: 0 };
   const vids = {}, chs = {};
   for (let i = 0; i < fresh.length; i += 50) {
-    const j = await yt(env, "videos", { part: "contentDetails,statistics", id: fresh.slice(i, i + 50).map((x) => x.id).join(",") });
-    for (const v of j.items || []) vids[v.id] = { min: dur(v.contentDetails.duration), views: +v.statistics.viewCount || 0 };
+    const j = await yt(env, "videos", { part: "snippet,contentDetails,statistics", id: fresh.slice(i, i + 50).map((x) => x.id).join(",") });
+    for (const v of j.items || []) vids[v.id] = { min: dur(v.contentDetails.duration), views: +v.statistics.viewCount || 0,
+      cat: v.snippet.categoryId, lang: (v.snippet.defaultAudioLanguage || v.snippet.defaultLanguage || "en").toLowerCase() };
   }
   const cids = [...new Set(fresh.map((x) => x.channelId))];
   for (let i = 0; i < cids.length; i += 50) {
@@ -230,9 +248,9 @@ async function starSearch(env, which, sinceMs, dry = false) {
   for (const x of fresh) {
     const v = vids[x.id], subs = chs[x.channelId] || 0;
     if (!dry) await env.KV.put("v:" + x.id, "1", { expirationTtl: 7 * 86400 });
-    if (!v || v.min < 15 || subs < MIN_SUBS) continue;
+    if (!v || v.min < 15 || v.min > 240 || subs < MIN_SUBS || !CAT_OK.has(v.cat) || !v.lang.startsWith("en")) continue;
     const { p, why } = score(cfg, { tier: "C", sport: false }, x.title, new Set());
-    good.push({ ...x, ...v, subs, p, why });
+    good.push({ ...x, min: v.min, views: v.views, subs, p, why });
   }
   good.sort((a, b) => b.p - a.p);
   if (good.length && !dry) {
