@@ -12,6 +12,8 @@ NB="Christina Ricci|Kenan Thompson|Josh Peck|Corey Feldman|Faizon Love|Mo'Nique/
 MO="million;billion;$;paid;pay;money;broke;bankrupt;debt;owe;owes;sued;sue;lawsuit;divorce;contract;salary;net worth;fortune;turned down;offer;settlement;estate;inheritance;deal".split(";")
 CO="reveals;admits;exposes;finally;truth;confirms;speaks out;breaks silence;fired;betrayed;scammed;cheated;regret;apologizes;responds;beef;fallout".split(";")
 JU="#shorts;shorts;best of;compilation;highlights;livestream;live stream;reaction;trailer;teaser".split(";")
+# NX — главные звёзды для поиска по всему YouTube каждые 2 часа (остальные имена уровня A — раз в день)
+NX="Taylor Swift|Beyoncé|Kim Kardashian|Kylie Jenner|Kris Jenner|Kanye West|Drake|Rihanna|Jay-Z|Diddy|Justin Bieber|Hailey Bieber|Selena Gomez|Ariana Grande|Lady Gaga|Britney Spears|Jennifer Lopez|Ben Affleck|Leonardo DiCaprio|Brad Pitt|Angelina Jolie|Tom Cruise|Will Smith|Jada Pinkett Smith|Dwayne Johnson|Kevin Hart|Johnny Depp|Jennifer Aniston|Tom Hanks|Denzel Washington|Robert Downey Jr.|Keanu Reeves|Ryan Reynolds|Blake Lively|Zendaya|Sydney Sweeney|Macaulay Culkin|Eddie Murphy|Adam Sandler|Jim Carrey|Mel Gibson|Arnold Schwarzenegger|Sylvester Stallone|Oprah Winfrey|Ellen DeGeneres|Steve Harvey|Nick Cannon|Snoop Dogg|50 Cent|Eminem|Nicki Minaj|Cardi B|Travis Kelce|LeBron James|Michael Jordan|Tom Brady|Floyd Mayweather|Mike Tyson|Jake Paul|Paris Hilton|Martha Stewart|Dave Chappelle|Chris Rock|Katt Williams|Jamie Foxx|Mariah Carey|Kevin Costner|Charlie Sheen|Lindsay Lohan|Prince Harry"
 TH=5
 S="{http://www.w3.org/2005/Atom}";Y="{http://www.youtube.com/xml/schemas/2015}";M="{http://search.yahoo.com/mrss/}"
 n=lambda s:" "+re.sub(r"[^\w$']+"," ",(s or "").lower())+" "
