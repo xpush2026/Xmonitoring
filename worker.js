@@ -8,7 +8,8 @@
 //   TG_TOKEN   — токен бота (секрет)
 //   TG_CHAT    — ваш chat_id
 //   HUB_SECRET — любая длинная случайная строка (секрет)
-// Расписание (Cron Trigger): */15 * * * * — продлевает подписку на каналы.
+//   YT_KEY     — ключ YouTube Data API (секрет) — для поиска звёзд по всему YouTube
+// Расписание (Cron Trigger): */15 * * * * — продлевает подписку на каналы и ищет звёзд на других каналах.
 
 const ZW_URL = "https://raw.githubusercontent.com/xpush2026/xmonitoring/main/zw.py";
 const HUB = "https://pubsubhubbub.appspot.com/subscribe";
@@ -19,6 +20,15 @@ const MAX_AGE_H = 12;             // старее — не присылать (�
 const MIN_SCORE = 3;              // присылать выпуски с баллом от 3 …
 const ALL_TIER_A = true;          // … и все выпуски (кроме шортов) каналов уровня A
 const HOT_SCORE = 5;              // от этого балла — 🔥
+// Поиск звёзд по всему YouTube (лимит Google — около 100 поисков в день)
+const STAR_EVERY_H = 2;           // главные звёзды (список NX) — раз в 2 часа
+const REST_EVERY_H = 24;          // остальные имена уровня A — раз в сутки
+const STAR_GROUP = 12;            // имён в одном поисковом запросе
+const REST_GROUP = 15;
+const MIN_SUBS = 20000;           // каналы меньше этого — пропускаем (там много подделок и ИИ-роликов)
+const STAR_STOP = ["reacts", "reaction", "reacting", "compilation", "tribute", "fan made", "fanmade", "ai generated", "explained", "breakdown",
+  "full movie", "movie recap", "audiobook", "best moments", "funniest moments", "top 10", "edit", "lyrics", "karaoke", "documentary", "biography",
+  "life story", "net worth", "rise and fall", "what happened to", "livestream", "live stream", "trailer", "teaser", "highlights", "shorts"];
 
 let CFG = null, CFG_AT = 0;
 
@@ -37,7 +47,8 @@ async function config() {
       const parts = k.split("/");
       names.push({ name: parts[0], tier: T, keys: parts.filter((a) => a.length > 2) });
     }
-  CFG = { channels, names, MO: str("MO").split(";"), CO: str("CO").split(";"), JU: str("JU").split(";") };
+  const stars = new Set(str("NX").split("|").filter(Boolean));
+  CFG = { channels, names, stars, MO: str("MO").split(";"), CO: str("CO").split(";"), JU: str("JU").split(";") };
   CFG_AT = Date.now();
   return CFG;
 }
@@ -161,6 +172,106 @@ async function subscribeBatch(env, force = false) {
   return { batch: part.length, accepted: ok, done: st.idx, total: ids.length };
 }
 
+
+// ---------- поиск звёзд на каналах не из списка ----------
+const iso = (t) => new Date(t).toISOString().replace(/\.\d+Z$/, "Z");
+const dur = (d) => { const m = (d || "").match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/) || []; return (+m[1] || 0) * 60 + (+m[2] || 0) + (+m[3] || 0) / 60; };
+const kfmt = (v) => (v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1e3 ? Math.round(v / 1e3) + "K" : String(v));
+
+async function yt(env, path, params) {
+  const u = "https://www.googleapis.com/youtube/v3/" + path + "?" + new URLSearchParams({ ...params, key: env.YT_KEY });
+  const r = await fetch(u);
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.errors?.[0]?.reason || j.error.message);
+  return j;
+}
+
+function starGroups(cfg, which) {
+  const A = cfg.names.filter((n) => n.tier === "A");
+  const list = which === "star" ? A.filter((n) => cfg.stars.has(n.name)) : A.filter((n) => !cfg.stars.has(n.name));
+  const size = which === "star" ? STAR_GROUP : REST_GROUP;
+  const out = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
+}
+
+async function starSearch(env, which, sinceMs, dry = false) {
+  const cfg = await config();
+  const groups = starGroups(cfg, which);
+  const found = new Map();
+  for (const g of groups) {
+    const q = g.map((n) => '"' + n.name.replace(/"/g, "") + '"').join("|");
+    const j = await yt(env, "search", { part: "snippet", type: "video", order: "date", maxResults: "50", videoDuration: "long",
+      relevanceLanguage: "en", publishedAfter: iso(sinceMs), q });
+    for (const it of j.items || []) {
+      const s = it.snippet, id = it.id.videoId;
+      if (!id || s.liveBroadcastContent !== "none" || cfg.channels[s.channelId]) continue;
+      const t = norm(decode(s.title));
+      const who = g.find((n) => n.keys.some((k) => has(t, k)));
+      if (!who || STAR_STOP.some((w) => has(t, w))) continue;
+      found.set(id, { id, title: decode(s.title), channelId: s.channelId, channel: decode(s.channelTitle), who: who.name, published: s.publishedAt });
+    }
+  }
+  let items = [...found.values()];
+  const fresh = [];
+  for (const x of items) if (dry || !(await env.KV.get("v:" + x.id))) fresh.push(x);
+  if (!fresh.length) return { searches: groups.length, found: 0 };
+  const vids = {}, chs = {};
+  for (let i = 0; i < fresh.length; i += 50) {
+    const j = await yt(env, "videos", { part: "contentDetails,statistics", id: fresh.slice(i, i + 50).map((x) => x.id).join(",") });
+    for (const v of j.items || []) vids[v.id] = { min: dur(v.contentDetails.duration), views: +v.statistics.viewCount || 0 };
+  }
+  const cids = [...new Set(fresh.map((x) => x.channelId))];
+  for (let i = 0; i < cids.length; i += 50) {
+    const j = await yt(env, "channels", { part: "statistics", id: cids.slice(i, i + 50).join(",") });
+    for (const c of j.items || []) chs[c.id] = +c.statistics.subscriberCount || 0;
+  }
+  const good = [];
+  for (const x of fresh) {
+    const v = vids[x.id], subs = chs[x.channelId] || 0;
+    if (!dry) await env.KV.put("v:" + x.id, "1", { expirationTtl: 7 * 86400 });
+    if (!v || v.min < 15 || subs < MIN_SUBS) continue;
+    const { p, why } = score(cfg, { tier: "C", sport: false }, x.title, new Set());
+    good.push({ ...x, ...v, subs, p, why });
+  }
+  good.sort((a, b) => b.p - a.p);
+  if (good.length && !dry) {
+    const text = good.map((x) => {
+      const h = Math.max(0, (Date.now() - Date.parse(x.published)) / 3600e3);
+      return `⭐ ${x.who} на канале не из списка\n📺 ${x.channel} (${kfmt(x.subs)} подписчиков)\n${x.title}\n⭐ ${x.p}: ${x.why.join(", ")}\n⏱ ${Math.round(x.min)} мин · вышло ${h < 1 ? Math.round(h * 60) + " мин" : h.toFixed(1) + " ч"} назад · ${kfmt(x.views)} просмотров\nhttps://www.youtube.com/watch?v=${x.id}`;
+    }).join("\n\n");
+    await tg(env, text);
+  }
+  return { searches: groups.length, found: items.length, sent: good.length, items: dry ? good : undefined };
+}
+
+async function starTick(env) {
+  if (!env.YT_KEY) return { skip: "no YT_KEY" };
+  const st = JSON.parse((await env.KV.get("stars")) || "{}");
+  const now = Date.now();
+  if (st.pauseUntil && now < st.pauseUntil) return { skip: "quota pause" };
+  let which = null;
+  if (!st.star || now - st.star >= STAR_EVERY_H * 3600e3 - 5 * 60e3) which = "star";
+  else if (!st.rest || now - st.rest >= REST_EVERY_H * 3600e3 - 5 * 60e3) which = "rest";
+  if (!which) return { skip: "not due" };
+  const since = Math.max(st[which] || 0, now - (which === "star" ? 6 : 26) * 3600e3) - 20 * 60e3;
+  try {
+    const r = await starSearch(env, which, since);
+    st[which] = now;
+    await env.KV.put("stars", JSON.stringify(st));
+    return { which, ...r };
+  } catch (e) {
+    const msg = String(e.message || e);
+    if (/quota/i.test(msg)) {
+      const d = new Date(); d.setUTCHours(8, 5, 0, 0); if (d.getTime() <= now) d.setUTCDate(d.getUTCDate() + 1); // после полуночи по тихоокеанскому времени
+      st.pauseUntil = d.getTime();
+    }
+    if (st.lastErr !== msg) { st.lastErr = msg; await tg(env, "⚠️ Поиск звёзд по YouTube: " + msg); }
+    await env.KV.put("stars", JSON.stringify(st));
+    return { which, error: msg };
+  }
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -184,13 +295,25 @@ export default {
       const r = await subscribeBatch(env, true);
       return Response.json({ telegram: sent, channels: Object.keys(cfg.channels).length, subscribe: r });
     }
+    if (url.pathname === "/stars") {
+      if (url.searchParams.get("key") !== env.HUB_SECRET) return new Response("нужен ?key=HUB_SECRET", { status: 403 });
+      if (!env.YT_KEY) return Response.json({ error: "нет YT_KEY в настройках воркера" });
+      try {
+        const r = await starSearch(env, "star", Date.now() - 24 * 3600e3, true);
+        return Response.json(r);
+      } catch (e) { return Response.json({ error: String(e.message || e) }); }
+    }
     if (url.pathname === "/status") {
       const st = JSON.parse((await env.KV.get("sub")) || "{}");
-      return Response.json({ self: await env.KV.get("self"), subscribe: st });
+      return Response.json({ self: await env.KV.get("self"), subscribe: st, stars: JSON.parse((await env.KV.get("stars")) || "{}"), yt_key: !!env.YT_KEY });
     }
     return new Response("YouTube → Telegram monitor");
   },
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(subscribeBatch(env).then((r) => console.log(JSON.stringify(r))));
+    ctx.waitUntil((async () => {
+      const r = await subscribeBatch(env);
+      console.log(JSON.stringify(r));
+      if (!r.batch) console.log(JSON.stringify(await starTick(env)));   // не в том же запуске, что подписка (лимит 50 запросов)
+    })());
   },
 };
