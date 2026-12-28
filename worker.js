@@ -312,6 +312,81 @@ async function starTick(env) {
 }
 
 
+// ---------- новости Google News по главным звёздам (список NX) ----------
+const NEWS_EVERY_M = 30;          // как часто проверять новости
+const NEWS_GROUP = 10;            // имён в одном запросе
+const NEWS_MAX = 8;               // новостей в одном сообщении
+const NEWS_STOP = ["net worth", "quote of the day", "horoscope", "box office", "quiz", "birthday", "age height", "wiki", "biography", "everything to know"];
+
+function newsItems(xml) {
+  return [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => {
+    const it = m[1].replace(/<!\[CDATA\[|\]\]>/g, "");
+    const title = tag(it, "title"), source = tag(it, "source");
+    return { title, head: source && title.endsWith(" - " + source) ? title.slice(0, -(source.length + 3)) : title.replace(/ - [^-]+$/, ""),
+      source, link: tag(it, "link"), pub: Date.parse(tag(it, "pubDate")) };
+  });
+}
+
+async function newsSearch(env, sinceMs, dry = false) {
+  const cfg = await config();
+  const stars = cfg.names.filter((n) => cfg.stars.has(n.name));
+  const groups = [];
+  for (let i = 0; i < stars.length; i += NEWS_GROUP) groups.push(stars.slice(i, i + NEWS_GROUP));
+  const st = JSON.parse((await env.KV.get("news")) || '{"seen":[]}');
+  const seen = new Set(st.seen || []);
+  const feeds = await Promise.all(groups.map(async (g) => {
+    const q = "(" + g.map((n) => `"${n.name}"`).join(" OR ") + ") when:3h";
+    try {
+      const r = await fetch("https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=en-US&gl=US&ceid=US:en");
+      return r.ok ? newsItems(await r.text()) : null;
+    } catch { return null; }
+  }));
+  const errors = feeds.filter((f) => !f).length;
+  const good = [], perStar = {};
+  for (const it of feeds.flat().filter(Boolean)) {
+    if (!(it.pub > sinceMs)) continue;
+    const t = norm(it.head);
+    const who = stars.find((n) => n.keys.some((k) => has(t, k)));      // звезда должна быть в заголовке
+    if (!who || NEWS_STOP.some((w) => has(t, w))) continue;
+    const money = cfg.MO.some((w) => has(t, w)), conflict = cfg.CO.some((w) => has(t, w));
+    if (!money && !conflict) continue;
+    const num = (it.head.match(/[$£€]\s?[\d.,]+\s?(?:million|billion|m|bn|k)?/i) || [""])[0].toLowerCase().replace(/\s/g, "");
+    const keys = [t.trim().slice(0, 70), num ? who.name + "|" + num : null].filter(Boolean);   // одна история из разных изданий
+    if (keys.some((k) => seen.has(k))) continue;
+    keys.forEach((k) => seen.add(k));
+    if ((perStar[who.name] = (perStar[who.name] || 0) + 1) > 2) continue;
+    good.push({ ...it, who: who.name, why: [money && "деньги", conflict && "признание/конфликт"].filter(Boolean) });
+  }
+  good.sort((a, b) => (b.why.includes("деньги") - a.why.includes("деньги")) || b.pub - a.pub);
+  const send = good.slice(0, NEWS_MAX);
+  let sent = 0;
+  if (!dry) {
+    st.seen = [...seen].slice(-800);
+    await env.KV.put("news", JSON.stringify(st));
+    if (send.length && st.at) {                                          // первый запуск только запоминает, без рассылки
+      const now = Date.now();
+      sent = send.length;
+      await tg(env, `📰 Новости (${send.length})\n\n` + send.map((x) => {
+        const m = Math.round((now - x.pub) / 60e3);
+        return `${x.why.includes("деньги") ? "💰" : "🗣"} ${x.head}\n${x.source} · ${m < 90 ? m + " мин" : (m / 60).toFixed(1) + " ч"} назад · ${x.who}\n${x.link}`;
+      }).join("\n\n"));
+    }
+  }
+  return { queries: groups.length, errors, found: good.length, sent, items: dry ? send.map((x) => x.title) : undefined };
+}
+
+async function newsTick(env) {
+  const st = JSON.parse((await env.KV.get("news")) || "{}");
+  const now = Date.now();
+  if (st.at && now - st.at < NEWS_EVERY_M * 60e3 - 3 * 60e3) return { skip: "not due" };
+  const r = await newsSearch(env, Math.max(st.at || 0, now - 3 * 3600e3) - 20 * 60e3);
+  const st2 = JSON.parse((await env.KV.get("news")) || "{}");
+  st2.at = now;
+  await env.KV.put("news", JSON.stringify(st2));
+  return { news: true, ...r };
+}
+
+
 // ---------- сверка: не пропустил ли YouTube уведомления ----------
 const REC_BATCH = 35;             // каналов за один запуск
 const REC_DELAY_M = 30;           // выпуск младше 30 минут не проверяем — уведомление может быть в пути
@@ -408,10 +483,15 @@ export default {
         return Response.json(r);
       } catch (e) { return Response.json({ error: String(e.message || e) }); }
     }
+    if (url.pathname === "/news") {
+      if (url.searchParams.get("key") !== env.HUB_SECRET) return new Response("нужен ?key=HUB_SECRET", { status: 403 });
+      try { return Response.json(await newsSearch(env, Date.now() - 3 * 3600e3, true)); }
+      catch (e) { return Response.json({ error: String(e.message || e) }); }
+    }
     if (url.pathname === "/status") {
       const st = JSON.parse((await env.KV.get("sub")) || "{}");
       return Response.json({ self: await env.KV.get("self"), subscribe: st, stars: JSON.parse((await env.KV.get("stars")) || "{}"), yt_key: !!env.YT_KEY,
-        since: +(await env.KV.get("since")) || null, today: JSON.parse((await env.KV.get("stats:" + chiDate(Date.now()))) || "null") });
+        news_at: JSON.parse((await env.KV.get("news")) || "{}").at || null, since: +(await env.KV.get("since")) || null, today: JSON.parse((await env.KV.get("stats:" + chiDate(Date.now()))) || "null") });
     }
     return new Response("YouTube → Telegram monitor");
   },
@@ -423,6 +503,9 @@ export default {
       const s = await starTick(env);
       console.log(JSON.stringify(s));
       if (s.which) return;
+      const n = await newsTick(env);
+      console.log(JSON.stringify(n));
+      if (n.news) return;
       console.log(JSON.stringify(await reconcile(env)));
     })());
   },
