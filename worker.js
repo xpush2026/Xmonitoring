@@ -318,13 +318,14 @@ async function starTick(env) {
 const NEWS_EVERY_M = 30;          // как часто проверять новости
 const NEWS_GROUP = 10;            // имён в одном запросе
 const NEWS_MAX = 8;               // новостей в одном сообщении
+const NEWS_HEADERS = { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36", "accept": "application/rss+xml,application/xml;q=0.9,*/*;q=0.8", "accept-language": "en-US,en;q=0.9" };
 const NEWS_STOP = ["net worth", "quote of the day", "horoscope", "box office", "quiz", "birthday", "age height", "wiki", "biography", "everything to know"];
 
 function newsItems(xml) {
   return [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => {
     const it = m[1].replace(/<!\[CDATA\[|\]\]>/g, "");
-    const title = tag(it, "title"), source = tag(it, "source");
-    return { title, head: source && title.endsWith(" - " + source) ? title.slice(0, -(source.length + 3)) : title.replace(/ - [^-]+$/, ""),
+    const title = tag(it, "title"), source = tag(it, "source") || tag(it, "News:Source");
+    return { title, head: source && title.endsWith(" - " + source) ? title.slice(0, -(source.length + 3)) : source ? title : title.replace(/ - [^-]+$/, ""),
       source, link: tag(it, "link"), pub: Date.parse(tag(it, "pubDate")) };
   });
 }
@@ -336,13 +337,25 @@ async function newsSearch(env, sinceMs, dry = false) {
   for (let i = 0; i < stars.length; i += NEWS_GROUP) groups.push(stars.slice(i, i + NEWS_GROUP));
   const st = JSON.parse((await env.KV.get("news")) || '{"seen":[]}');
   const seen = new Set(st.seen || []);
-  const feeds = await Promise.all(groups.map(async (g) => {
-    const q = "(" + g.map((n) => `"${n.name}"`).join(" OR ") + ") when:3h";
+  const via = { google: 0, bing: 0 }, errs = [];
+  const feeds = [];
+  for (const g of groups) {                                    // по очереди, чтобы Google не принял за атаку
+    const names = g.map((n) => `"${n.name}"`).join(" OR ");
+    let items = null;
     try {
-      const r = await fetch("https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=en-US&gl=US&ceid=US:en");
-      return r.ok ? newsItems(await r.text()) : null;
-    } catch { return null; }
-  }));
+      const r = await fetch("https://news.google.com/rss/search?q=" + encodeURIComponent("(" + names + ") when:3h") + "&hl=en-US&gl=US&ceid=US:en", { headers: NEWS_HEADERS });
+      const x = r.ok ? await r.text() : "";
+      if (x.includes("<rss")) { items = newsItems(x); via.google++; } else errs.push("google " + r.status);
+    } catch (e) { errs.push("google " + (e.message || e)); }
+    if (!items) {                                              // запасной источник — Bing News
+      try {
+        const r = await fetch("https://www.bing.com/news/search?q=" + encodeURIComponent(names) + "&format=rss&qft=sortbydate%3d%221%22", { headers: NEWS_HEADERS });
+        const x = r.ok ? await r.text() : "";
+        if (x.includes("<rss")) { items = newsItems(x); via.bing++; } else errs.push("bing " + r.status);
+      } catch (e) { errs.push("bing " + (e.message || e)); }
+    }
+    feeds.push(items);
+  }
   const errors = feeds.filter((f) => !f).length;
   const good = [], perStar = {};
   for (const it of feeds.flat().filter(Boolean)) {
@@ -374,7 +387,7 @@ async function newsSearch(env, sinceMs, dry = false) {
       }).join("\n\n"));
     }
   }
-  return { queries: groups.length, errors, found: good.length, sent, items: dry ? send.map((x) => x.title) : undefined };
+  return { queries: groups.length, errors, via, errs: [...new Set(errs)].slice(0, 6), found: good.length, sent, items: dry ? send.map((x) => x.title) : undefined };
 }
 
 async function newsTick(env) {
@@ -384,6 +397,11 @@ async function newsTick(env) {
   const r = await newsSearch(env, Math.max(st.at || 0, now - 3 * 3600e3) - 20 * 60e3);
   const st2 = JSON.parse((await env.KV.get("news")) || "{}");
   st2.at = now;
+  st2.via = r.via; st2.errs = r.errs;
+  const bad = r.errors === r.queries ? "все запросы с ошибкой: " + r.errs.join(", ") : "";
+  if (bad && st2.alert !== bad) await tg(env, "⚠️ Новости Google/Bing не загружаются (" + bad + "). Остальной мониторинг работает");
+  if (!bad && st2.alert) await tg(env, "✅ Новости снова загружаются");
+  st2.alert = bad;
   await env.KV.put("news", JSON.stringify(st2));
   return { news: true, ...r };
 }
@@ -493,7 +511,7 @@ export default {
     if (url.pathname === "/status") {
       const st = JSON.parse((await env.KV.get("sub")) || "{}");
       return Response.json({ self: await env.KV.get("self"), subscribe: st, stars: JSON.parse((await env.KV.get("stars")) || "{}"), yt_key: !!env.YT_KEY,
-        news_at: JSON.parse((await env.KV.get("news")) || "{}").at || null, since: +(await env.KV.get("since")) || null, today: JSON.parse((await env.KV.get("stats:" + chiDate(Date.now()))) || "null") });
+        news: (({ at, via, errs }) => ({ at, via, errs }))(JSON.parse((await env.KV.get("news")) || "{}")), since: +(await env.KV.get("since")) || null, today: JSON.parse((await env.KV.get("stats:" + chiDate(Date.now()))) || "null") });
     }
     return new Response("YouTube → Telegram monitor");
   },
