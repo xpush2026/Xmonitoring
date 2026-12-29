@@ -117,13 +117,15 @@ async function isShort(id) {
 const decode = (s) => s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 const tag = (xml, name) => { const m = xml.match(new RegExp(`<${name}[^>]*>([\\s\\S]*?)</${name}>`)); return m ? decode(m[1].trim()) : ""; };
 
+// TG_CHAT — один номер чата или несколько через запятую: 111,222
 async function tg(env, text) {
-  const r = await fetch(`https://api.telegram.org/bot${env.TG_TOKEN}/sendMessage`, {
+  const chats = String(env.TG_CHAT || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const rs = await Promise.all(chats.map((chat_id) => fetch(`https://api.telegram.org/bot${env.TG_TOKEN}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: env.TG_CHAT, text, disable_web_page_preview: true }),
-  });
-  return r.ok;
+    body: JSON.stringify({ chat_id, text, disable_web_page_preview: true }),
+  }).then((r) => r.ok).catch(() => false)));
+  return rs.some(Boolean);
 }
 
 async function hmacOk(env, body, header) {
