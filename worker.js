@@ -315,6 +315,7 @@ async function starTick(env) {
 
 
 // ---------- новости Google News по главным звёздам (список NX) ----------
+const NEWS_ON = false;           // новости выключены; чтобы включить снова — поставить true
 const NEWS_EVERY_M = 30;          // как часто проверять новости
 const NEWS_GROUP = 10;            // имён в одном запросе
 const NEWS_MAX = 8;               // новостей в одном сообщении
@@ -523,9 +524,11 @@ export default {
       const s = await starTick(env);
       console.log(JSON.stringify(s));
       if (s.which) return;
-      const n = await newsTick(env);
-      console.log(JSON.stringify(n));
-      if (n.news) return;
+      if (NEWS_ON) {
+        const n = await newsTick(env);
+        console.log(JSON.stringify(n));
+        if (n.news) return;
+      }
       console.log(JSON.stringify(await reconcile(env)));
     })());
   },
